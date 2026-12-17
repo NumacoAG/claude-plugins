@@ -33,7 +33,7 @@
     {
       "name": "mcp-mail",
       "source": "./mcp-mail",
-      "version": "0.6.0",
+      "version": "0.6.1",
       "description": "Self-hosted MCP server for your own mail, calendar, files, and read-only Microsoft Teams chats. Supports Microsoft 365, Google Workspace, IMAP, and local synced folders, plus native Google Docs inline comments. 62 tools; calendar, files and Teams are opt-in per account.",
       "author": {
         "name": "Numaco AG",
