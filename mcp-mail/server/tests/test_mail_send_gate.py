@@ -415,6 +415,225 @@ def test_layer1_sidechain_send_counts_as_replay(tmp_path: Path) -> None:
     assert ok is False
 
 
+# ---- current send already persisted before the hook (tool_use_id) -----------
+#
+# The transcript is written asynchronously, and Claude Code now usually persists
+# the assistant tool_use line of the send BEFORE its PreToolUse hook runs. The
+# gate recognises that line by the hook's ``tool_use_id`` and excludes only it
+# from the replay backstop.
+
+
+def _send_result(tool_id: str) -> dict:
+    return {
+        "type": "user",
+        "message": {
+            "role": "user",
+            "content": [
+                {"type": "tool_result", "tool_use_id": tool_id, "content": "ok"}
+            ],
+        },
+    }
+
+
+@pytest.mark.parametrize("name", [SEND_NAME, REPLY_NAME])
+def test_layer1_allows_current_send_already_persisted(tmp_path: Path, name: str) -> None:
+    # (a) The current send's own tool_use line is persisted after the answer,
+    # with no tool_result yet: this is the legitimate send, not a replay.
+    tp = _write_transcript(
+        tmp_path,
+        [
+            _ask_box("box1"),
+            _answer("box1", "Send email"),
+            _send_call(name=name, tool_id="toolu_current"),
+        ],
+    )
+    ok, box_id, detail = gate._evaluate_layer1(tp, "toolu_current")
+    assert (ok, box_id, detail) == (True, "box1", None)
+
+
+def test_layer1_allows_current_send_not_yet_persisted_with_id(tmp_path: Path) -> None:
+    # The other side of the race: the line is not written yet. Same answer.
+    tp = _write_transcript(tmp_path, [_ask_box("box1"), _answer("box1", "Send email")])
+    ok, box_id, _d = gate._evaluate_layer1(tp, "toolu_current")
+    assert (ok, box_id) == (True, "box1")
+
+
+def test_layer1_denies_other_send_persisted_after_answer(tmp_path: Path) -> None:
+    # (b) A DIFFERENT send already persisted after the answer is a replay, even
+    # though the current send is recognised and excluded.
+    tp = _write_transcript(
+        tmp_path,
+        [
+            _ask_box("box1"),
+            _answer("box1", "Send email"),
+            _send_call(tool_id="toolu_earlier"),
+            _send_result("toolu_earlier"),
+            _send_call(tool_id="toolu_current"),
+        ],
+    )
+    ok, _b, detail = gate._evaluate_layer1(tp, "toolu_current")
+    assert ok is False
+    assert detail == "a send already occurred after this authorization"
+
+
+def test_layer1_denies_other_send_even_when_current_not_persisted(tmp_path: Path) -> None:
+    tp = _write_transcript(
+        tmp_path,
+        [_ask_box("box1"), _answer("box1", "Send email"), _send_call(tool_id="toolu_x")],
+    )
+    ok, _b, _d = gate._evaluate_layer1(tp, "toolu_current")
+    assert ok is False
+
+
+def test_layer1_denies_when_a_sibling_send_is_persisted(tmp_path: Path) -> None:
+    # Two sends batched in one assistant message after one click: once both are
+    # persisted, each sees the other as a second send and is denied.
+    sibling_line = {
+        "type": "assistant",
+        "message": {
+            "role": "assistant",
+            "content": [
+                {"type": "tool_use", "id": "toolu_a", "name": SEND_NAME, "input": {}},
+                {"type": "tool_use", "id": "toolu_b", "name": REPLY_NAME, "input": {}},
+            ],
+        },
+    }
+    tp = _write_transcript(
+        tmp_path, [_ask_box("box1"), _answer("box1", "Send email"), sibling_line]
+    )
+    assert gate._evaluate_layer1(tp, "toolu_a")[0] is False
+    assert gate._evaluate_layer1(tp, "toolu_b")[0] is False
+
+
+def test_layer1_denies_sidechain_send_even_with_current_id(tmp_path: Path) -> None:
+    tp = _write_transcript(
+        tmp_path,
+        [
+            _ask_box("box1"),
+            _answer("box1", "Send email"),
+            _send_call(tool_id="toolu_sub", sidechain=True),
+            _send_call(tool_id="toolu_current"),
+        ],
+    )
+    assert gate._evaluate_layer1(tp, "toolu_current")[0] is False
+
+
+@pytest.mark.parametrize("missing", [None, "", 123, ["toolu_current"], {"id": "x"}])
+def test_layer1_without_usable_tool_use_id_keeps_strict_behaviour(
+    tmp_path: Path, missing: object
+) -> None:
+    # (c) No usable tool_use_id: nothing is excluded, so the persisted current
+    # send still trips the backstop, exactly as before.
+    tp = _write_transcript(
+        tmp_path,
+        [
+            _ask_box("box1"),
+            _answer("box1", "Send email"),
+            _send_call(tool_id="toolu_current"),
+        ],
+    )
+    ok, _b, detail = gate._evaluate_layer1(tp, missing)
+    assert ok is False
+    assert detail == "a send already occurred after this authorization"
+
+
+def test_layer1_tool_use_id_never_excludes_a_send_without_string_id(tmp_path: Path) -> None:
+    line = _send_call(tool_id="toolu_current")
+    line["message"]["content"][0]["id"] = None
+    tp = _write_transcript(
+        tmp_path, [_ask_box("box1"), _answer("box1", "Send email"), line]
+    )
+    assert gate._evaluate_layer1(tp, "toolu_current")[0] is False
+
+
+def test_layer1_denies_when_current_send_already_has_a_result(tmp_path: Path) -> None:
+    # The current tool_use already has a tool_result: it was already processed,
+    # so this hook call cannot be its first and only authorization.
+    tp = _write_transcript(
+        tmp_path,
+        [
+            _ask_box("box1"),
+            _answer("box1", "Send email"),
+            _send_call(tool_id="toolu_current"),
+            _send_result("toolu_current"),
+        ],
+    )
+    ok, _b, detail = gate._evaluate_layer1(tp, "toolu_current")
+    assert ok is False
+    assert detail == "the current send already has a result"
+
+
+def test_layer1_tool_use_id_does_not_bypass_canonical_box_or_label(tmp_path: Path) -> None:
+    for box, label in [
+        (_ask_box("box1", options=["Send email"]), "Send email"),
+        (_ask_box("box1"), "Save as draft"),
+        (_ask_box("box1"), "Do not send"),
+    ]:
+        tp = _write_transcript(
+            tmp_path,
+            [box, _answer("box1", label), _send_call(tool_id="toolu_current")],
+        )
+        assert gate._evaluate_layer1(tp, "toolu_current")[0] is False
+
+
+def test_layer1_tool_use_id_does_not_bypass_missing_answer(tmp_path: Path) -> None:
+    tp = _write_transcript(tmp_path, [_ask_box("box1"), _send_call(tool_id="toolu_current")])
+    assert gate._evaluate_layer1(tp, "toolu_current")[0] is False
+
+
+def test_decide_allows_persisted_current_send_then_ledger_denies_second(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # Layer 2 is unchanged: one click authorizes one send, even when each send
+    # arrives with its own tool_use_id and neither is in the transcript yet.
+    monkeypatch.setenv("MCP_MAIL_SENDGATE_DIR", str(tmp_path / "ledger"))
+    tp = _write_transcript(tmp_path, [_ask_box("box1"), _answer("box1", "Send email")])
+    base = {"session_id": "sess-Y", "transcript_path": tp, "tool_name": SEND_NAME}
+    d1, _ = gate.decide({**base, "tool_use_id": "toolu_a"})
+    assert d1 == "allow"
+    d2, detail = gate.decide({**base, "tool_use_id": "toolu_b"})
+    assert (d2, detail) == ("deny", "authorization already consumed")
+
+
+def test_decide_passes_tool_use_id_to_layer1(tmp_path: Path) -> None:
+    tp = _write_transcript(
+        tmp_path,
+        [
+            _ask_box("box1"),
+            _answer("box1", "Send email"),
+            _send_call(tool_id="toolu_current"),
+        ],
+    )
+    base = {"session_id": "s", "transcript_path": tp, "tool_name": SEND_NAME}
+    assert gate.decide({**base, "tool_use_id": "toolu_current"}, consume=False)[0] == "allow"
+    assert gate.decide(base, consume=False)[0] == "deny"
+    assert gate.decide({**base, "tool_use_id": "toolu_other"}, consume=False)[0] == "deny"
+
+
+def test_script_allows_persisted_current_send(tmp_path: Path) -> None:
+    tp = _write_transcript(
+        tmp_path,
+        [
+            _ask_box("box1"),
+            _answer("box1", "Send email"),
+            _send_call(name=REPLY_NAME, tool_id="toolu_current"),
+        ],
+    )
+    obj = {
+        "session_id": "sess-5",
+        "transcript_path": tp,
+        "tool_name": REPLY_NAME,
+        "tool_use_id": "toolu_current",
+    }
+    ledger = tmp_path / "ledger"
+    first = _run_gate(obj, ledger)
+    assert first.returncode == 0
+    assert json.loads(first.stdout)["hookSpecificOutput"]["permissionDecision"] == "allow"
+    # The same box cannot authorize a second send in a fresh process.
+    second = _run_gate({**obj, "tool_use_id": "toolu_next"}, ledger)
+    assert second.returncode == 2
+
+
 def test_layer1_skips_malformed_lines(tmp_path: Path) -> None:
     # A malformed JSONL line between valid ones must be skipped, not fatal, and
     # must never be treated as an answer.

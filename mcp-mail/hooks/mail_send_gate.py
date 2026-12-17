@@ -11,7 +11,11 @@ Contract (Claude Code PreToolUse hooks, verified against the docs and a live
 capture):
 
 * stdin is a single JSON object with (at least) ``session_id``,
-  ``transcript_path``, ``tool_name``, ``tool_input``.
+  ``transcript_path``, ``tool_name``, ``tool_input`` and ``tool_use_id`` (the
+  ``id`` of the assistant ``tool_use`` block being gated).
+* The transcript is written asynchronously: at PreToolUse time the current
+  send's own ``tool_use`` line may or may not already be persisted. Since
+  December 2026 it usually is. The gate must give the same answer either way.
 * ALLOW = exit 0 with a JSON ``hookSpecificOutput`` on stdout whose
   ``permissionDecision`` is ``"allow"`` (auto-approves, suppressing the prompt).
 * DENY = exit 2 with a human-readable reason on stderr (the unambiguous block
@@ -30,10 +34,14 @@ BOTH pass):
 
 * Layer 1 (transcript governance): the LATEST AskUserQuestion answer in the main
   thread must be exactly {"Send email"} AND come from the canonical three-option
-  box, and no send tool may already be persisted at or after that answer
-  (cross-turn replay backstop, counting sub-agent sends too). The current send and
-  any same-message sibling are NOT yet in the transcript at PreToolUse, so this
-  never misfires on the legitimate first send.
+  box, and no OTHER send tool may already be persisted at or after that answer
+  (cross-turn replay backstop, counting sub-agent sends too). The current send is
+  recognised by the ``tool_use_id`` on stdin and is the only send excluded from
+  the backstop, so it does not trip on its own line when the harness persisted
+  it before the hook ran. Without a ``tool_use_id`` nothing is excluded (the
+  older, stricter behaviour). A same-message sibling send that is already
+  persisted counts as another send and denies. If the current send already has
+  a ``tool_result`` in the transcript, it was already processed: deny.
 * Layer 2 (single-use ledger): the answer's box id is consumed exactly once under
   an exclusive OS lock, so a single "Send email" click cannot authorize two
   parallel sends batched into one assistant message.
@@ -201,13 +209,25 @@ def _is_canonical_box(box_input: object) -> bool:
 # ---- Layer 1: transcript governance -----------------------------------------
 
 
-def _evaluate_layer1(transcript_path: str) -> tuple[bool, str | None, str | None]:
+def _evaluate_layer1(
+    transcript_path: str, current_tool_use_id: object = None
+) -> tuple[bool, str | None, str | None]:
     """Scan the transcript. Return (ok, box_id, deny_detail).
 
     ``ok`` True only when the latest main-thread AskUserQuestion answer is exactly
     {"Send email"}, that answer's originating box is the canonical three-option box,
-    and no send tool is persisted at or after it.
+    and no send tool other than the current one is persisted at or after it.
+
+    ``current_tool_use_id`` is the ``tool_use_id`` of the send being gated (from
+    the hook's stdin). Only a non-empty string is honoured; anything else means
+    "unknown", and then every persisted send counts toward the replay backstop.
     """
+    current_id = (
+        current_tool_use_id
+        if isinstance(current_tool_use_id, str) and current_tool_use_id
+        else None
+    )
+
     try:
         if not os.path.isfile(transcript_path) or os.path.getsize(transcript_path) == 0:
             return False, None, "no transcript"
@@ -220,6 +240,8 @@ def _evaluate_layer1(transcript_path: str) -> tuple[bool, str | None, str | None
     # Candidate answers: (line_index, box_id, labels).
     answers: list[tuple[int, str, set[str]]] = []
     send_indices: list[int] = []
+    # True once a tool_result for the current send is seen anywhere.
+    current_has_result = False
 
     try:
         with open(transcript_path, encoding="utf-8") as f:
@@ -257,9 +279,22 @@ def _evaluate_layer1(transcript_path: str) -> tuple[bool, str | None, str | None
                                 if tname == ASK_TOOL_NAME:
                                     id2input[tid] = item.get("input")
                             if tname in SEND_TOOL_NAMES:
+                                # The current send's own tool_use line (already
+                                # persisted, still without a result) is not a
+                                # replay of this authorization. Every other
+                                # send, including one with no string id, counts.
+                                if current_id is not None and tid == current_id:
+                                    continue
                                 send_indices.append(line_index)
 
                 elif mtype == "user" and isinstance(content, list):
+                    if current_id is not None and any(
+                        isinstance(item, dict)
+                        and item.get("type") == "tool_result"
+                        and item.get("tool_use_id") == current_id
+                        for item in content
+                    ):
+                        current_has_result = True
                     if is_sidechain:
                         # Sub-agent answers never authorize a main-thread send.
                         continue
@@ -293,6 +328,9 @@ def _evaluate_layer1(transcript_path: str) -> tuple[bool, str | None, str | None
         # UnicodeDecodeError from a non-UTF-8 transcript, or anything else)
         # must DENY rather than escape this layer.
         return False, None, "transcript read error"
+
+    if current_has_result:
+        return False, None, "the current send already has a result"
 
     if not answers:
         return False, None, "no AskUserQuestion answer"
@@ -612,7 +650,7 @@ def decide(obj: dict, *, consume: bool = True) -> tuple[str, str | None]:
     if not isinstance(transcript_path, str) or not transcript_path:
         return "deny", "missing transcript_path"
 
-    ok, box_id, detail = _evaluate_layer1(transcript_path)
+    ok, box_id, detail = _evaluate_layer1(transcript_path, obj.get("tool_use_id"))
     if not ok or box_id is None:
         return "deny", detail
 
